@@ -280,27 +280,31 @@ methods for only some usage of a particular IMR type (see section
 
 ### `optional`
 
-FIXME: change optional to provide thin abstraction that imposes no performance
-cost but allows checking whether the optional is engaged? (consistent with
-`imr::view` as well) *This has been done in the code, update the spec.*
-
 ```c++
 template<typename Tag, typename IMRType>
 struct imr::optional {
-    using view = IMRType::view;
+    struct view {
+        template<typename Context>
+        IMRType::view get(const Context&);
+    };
 
     template<typename... Args>
     void serialize(Args&&...) noexcept;
 };
 ```
 
-TODO
+`optional` represents an object that may not be present in some circumstances.
+Information whether it does is not stored in any sort of metadata, but the
+deserialisation context is expected to provide it.
 
 #### Context requirements
 
 ```c++
 bool is_present<Tag>() const noexcept;
 ```
+
+Optionals require the deserialisation context to provide information whether
+the underlying object is present.
 
 ### `variant`
 
@@ -458,8 +462,60 @@ latest invocation of the object mover method.
 
 ## Memory allocations
 
-TODO: object_allocator
+IMR objects are allowed to own memory and it is therefore expected that during
+serialisation there will be a need to perform allocation. A convenience class
+`imr::alloc::object_allocator` exists to aid this process.
+
+The object allocator provides serialisation helpers for both sizing and writing
+phases, which act similarily to the structure serialisation helpers and return
+a pointer to the owned object. After the sizing phase member function
+`allocate_all()` needs to be called which allocates all the reserved buffers.
+
+*Note that in case there is a chain of owned objects (e.g. a list) placeholders
+can be used for pointers to avoid recursion.*
+
+```c++
+using imr_type1 = ...;
+using imr_type2 = ...;
+
+imr::alloc::object_allocator allocator;
+
+auto writer = [&] (auto serializer, auto& allocator) noexcept {
+    imr::placeholder<imr::pod<void*>> pointer;
+    auto ret = serializer
+        .serialize(pointer)
+        .done();
+
+    auto pointer_to_owned_object = allocator.allocate_nested<imr_type2>()
+        .serialize(...)
+        .serialize(...)
+        .done();
+
+    pointer.serialize(pointer_to_owned_object);
+
+    return ret;
+};
+
+auto size = imr_type1::size_when_serialized(writer , allocator.get_size());
+
+auto obj = std::make_unique<uint8_t[]>(size.total_storage());
+allocator.allocate_all();
+
+imr_type1::serialize(obj.get(), writer, allocator.get_serializer());
+```
 
 ### Log-Structured Allocator support
 
-TODO: lsa support
+LSA relies on migrator objects to provide logic necessary for moving objects
+and obtaining their size. To do these action the information about the IMR type
+of the object needs to be preserved as well as at least minimal external
+context sufficient for calling the mover.
+
+An helper class template is provided which takes the IMR type and (context
+factory)[#context_factories] type as template parameters as well as actual
+context factory in constructor and implements `migrate_fn_type` interface.
+
+```c++
+imr::alloc::lsa_migrate_fn<IMRType, ContextFactory> migrator(context_factory);
+auto ptr = current_allocator().alloc(migrator, size, 1);
+```
